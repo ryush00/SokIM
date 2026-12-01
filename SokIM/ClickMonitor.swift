@@ -1,3 +1,4 @@
+import ApplicationServices
 import QuartzCore
 
 enum ClickMonitorError: Error, CustomStringConvertible {
