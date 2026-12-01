@@ -195,6 +195,122 @@ func containsHangul(_ text: String?) -> Bool {
     }
 }
 
+// MARK: - 포커스 앱에 입력 소스 선택 요청
+
+/*
+ 속이 스스로 TISSelectInputSource로 속을 고르면 메뉴 막대만 속으로 바뀌고,
+ 포커스 앱은 다시 포커스될 때까지 이전 소스(ABC)로 입력한다.
+ 입력 메뉴는 키보드 포커스를 가진 앱의 TSM 포트에 선택을 요청하고, 앱이 스스로 전환한다.
+ 여기서도 같은 요청을 보낸다. https://github.com/laishulu/macism/blob/master/TSMUtils.swift
+
+ 비공개 심볼이라 런타임에 찾는다. 없으면 요청하지 못하고, 부른 쪽이 TISSelectInputSource로 대신한다.
+ */
+
+private typealias KeyFocusProcessFn = @convention(c) (
+    UnsafeMutablePointer<ProcessSerialNumber>, UnsafeMutablePointer<DarwinBoolean>
+) -> Int32
+private typealias ProcessPIDFn = @convention(c) (
+    UnsafePointer<ProcessSerialNumber>, UnsafeMutablePointer<pid_t>
+) -> OSStatus
+private typealias PerProcessRemotePortFn = @convention(c) (
+    CFAllocator?, CFString, pid_t
+) -> Unmanaged<CFMessagePort>?
+private typealias FlattenInputSourceFn = @convention(c) (
+    TISInputSource, UnsafeMutablePointer<Unmanaged<AnyObject>?>
+) -> DarwinBoolean
+
+private func privateSymbol<T>(_ name: String, as type: T.Type) -> T? {
+    let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+    return dlsym(rtldDefault, name).map { unsafeBitCast($0, to: type) }
+}
+
+/** 글쇠를 받는 프로세스. Spotlight 같은 비활성 패널이 포커스를 가지면 프런트 앱과 다르다. */
+func keyFocusProcessID() -> pid_t? {
+    guard let keyFocusProcess = privateSymbol("CPSGetKeyFocusProcess", as: KeyFocusProcessFn.self),
+          let processPID = privateSymbol("GetProcessPID", as: ProcessPIDFn.self) else {
+        return nil
+    }
+
+    var psn = ProcessSerialNumber()
+    var ignored: DarwinBoolean = false
+    var pid: pid_t = -1
+    guard keyFocusProcess(&psn, &ignored) == 0, processPID(&psn, &pid) == noErr, pid > 0 else {
+        return nil
+    }
+
+    return pid
+}
+
+enum InputSourceRequestResult {
+    /** 앱이 요청을 받았다. 실제로 바꿨는지는 현재 입력 소스로 확인한다. */
+    case accepted
+    /** 요청은 앱의 포트에 들어갔지만 제때 답이 없었다. 앱이 뒤늦게 처리할 수 있다. */
+    case pending
+    /** 요청하지 못했다. */
+    case failed
+}
+
+private let tsmPortName = "com.apple.tsm.portname"
+/** 입력 메뉴가 입력 소스를 고를 때 보내는 메시지 */
+private let tsmSelectInputSourceMessageID: Int32 = 7
+private let tsmSelectedInputSourceKey = "tsmInputSourceSelectedInpSrcKey"
+private let tsmReplyErrorKey = "tsmInputModeReplyToServerErrorKey"
+private let tsmRequestTimeout: CFTimeInterval = 0.3
+private let tsmRequestQueue = DispatchQueue(label: "com.kiding.inputmethod.sok.tsmRequest")
+
+/**
+ pid 프로세스의 TSM 포트에 source 선택을 요청한다. 메인 스레드에서 부른다.
+ completion은 메인 스레드에서 불린다. 요청을 보내지 못하면 돌아오기 전에 불린다.
+ */
+func requestInputSourceSelection(
+    _ source: TISInputSource,
+    inProcess pid: pid_t,
+    completion: @escaping (InputSourceRequestResult) -> Void
+) {
+    guard let makeRemotePort = privateSymbol("CFMessagePortCreatePerProcessRemote", as: PerProcessRemotePortFn.self),
+          let flatten = privateSymbol("_CreateFlattenedInputSource", as: FlattenInputSourceFn.self) else {
+        completion(.failed)
+        return
+    }
+
+    var flattened: Unmanaged<AnyObject>?
+    guard flatten(source, &flattened).boolValue,
+          let flat = flattened?.takeRetainedValue(),
+          let data = CFPropertyListCreateData(
+            kCFAllocatorDefault, [tsmSelectedInputSourceKey: flat] as CFDictionary, .xmlFormat_v1_0, 0, nil
+          )?.takeRetainedValue(),
+          let port = makeRemotePort(kCFAllocatorDefault, tsmPortName as CFString, pid)?.takeRetainedValue() else {
+        completion(.failed)
+        return
+    }
+
+    // 앱은 전환하면서 속(IMK 서버)의 메인 스레드를 부른다. 메인 스레드를 막고 기다리지 않는다.
+    tsmRequestQueue.async {
+        var reply: Unmanaged<CFData>?
+        let status = CFMessagePortSendRequest(
+            port, tsmSelectInputSourceMessageID, data,
+            tsmRequestTimeout, tsmRequestTimeout, CFRunLoopMode.defaultMode.rawValue, &reply
+        )
+        let replyData = reply?.takeRetainedValue()
+
+        var result: InputSourceRequestResult
+        switch status {
+        case kCFMessagePortSuccess: result = .accepted
+        case kCFMessagePortReceiveTimeout: result = .pending
+        default: result = .failed
+        }
+
+        if result == .accepted, let replyData,
+           let plist = CFPropertyListCreateWithData(kCFAllocatorDefault, replyData, 0, nil, nil)?
+            .takeRetainedValue() as? [String: Any],
+           let error = plist[tsmReplyErrorKey] as? Int, error != 0 {
+            result = .failed
+        }
+
+        DispatchQueue.main.async { completion(result) }
+    }
+}
+
 // MARK: - 물리 키보드 Caps Lock 상태
 
 private var state: Bool = false

@@ -38,6 +38,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
     private var mouseStuckSamples = 0
     private var cursorWatch: Timer?
     private var recoverWork: DispatchWorkItem?
+    private var isSelectingSokIM = false
     private var postingReturnKey = false
     var inputEngine: Engine.Type = TwoSetEngine.self {
         didSet {
@@ -553,9 +554,65 @@ class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDele
         commit()
         state.engine = state.engines.한
         statusBar.setEngine(state.engines.한)
-        let status = selectSokIMInputSource()
-        notice("selectSokIMHangulFromShortcut \(status) now=\(currentInputSourceIDs().joined(separator: ", "))")
+        selectSokIMInFocusedApp()
         setKeyboardCapsLock(enabled: false)
+    }
+
+    /**
+     속을 고른다. 속이 스스로 TISSelectInputSource로 고르면 메뉴 막대만 속으로 바뀌고
+     포커스 앱은 다시 포커스될 때까지 ABC로 입력하므로, 포커스 앱에 전환을 요청한다.
+     */
+    private func selectSokIMInFocusedApp() {
+        guard !isSelectingSokIM else { return }
+
+        // 게임 경로는 TISSelectInputSource에 맞춰져 있어 그대로 둔다.
+        guard !looksLikeFrontmostRawGame() else {
+            selectSokIMByTIS(reason: "게임")
+            return
+        }
+
+        guard let sok = sokIMSelectableSource(),
+              let pid = keyFocusProcessID() ?? NSWorkspace.shared.frontmostApplication?.processIdentifier,
+              pid != ProcessInfo.processInfo.processIdentifier
+        else {
+            selectSokIMByTIS(reason: "요청 불가")
+            return
+        }
+
+        isSelectingSokIM = true
+        let startedAt = ProcessInfo.processInfo.systemUptime
+        requestInputSourceSelection(sok, inProcess: pid) { [weak self] result in
+            guard let self else { return }
+            let elapsed = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+
+            switch result {
+            case .failed:
+                self.isSelectingSokIM = false
+                self.selectSokIMByTIS(reason: "요청 실패 pid=\(pid)")
+            case .pending:
+                // 요청은 앱의 포트에 들어가 있다. 여기서 TISSelectInputSource로 먼저 고르면
+                // 앱이 뒤늦게 요청을 처리할 때 이미 선택된 소스로 보고 넘겨서 ABC에 남는다.
+                self.isSelectingSokIM = false
+                notice("속 선택 요청 응답 없음 pid=\(pid) \(elapsed)ms")
+            case .accepted:
+                // 앱이 바꾼 결과가 이 프로세스에 반영된 뒤에 확인한다.
+                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(100)) { [weak self] in
+                    guard let self else { return }
+                    self.isSelectingSokIM = false
+                    if isSokIMCurrentInputSource() {
+                        notice("속 선택 요청 성공 pid=\(pid) \(elapsed)ms active=\(self.isIMEActive)")
+                    } else {
+                        // 암호 필드에서는 앱이 요청을 받고도 바꾸지 않는다.
+                        self.selectSokIMByTIS(reason: "요청 후 미전환 pid=\(pid)")
+                    }
+                }
+            }
+        }
+    }
+
+    private func selectSokIMByTIS(reason: String) {
+        let status = selectSokIMInputSource()
+        notice("속 선택 TIS(\(reason)) \(status) now=\(currentInputSourceIDs().joined(separator: ", "))")
     }
 
     /** GLFW 채팅처럼 marked text가 빈약한 클라이언트가 열려 있으면 속을 한글로 되돌린다. */
